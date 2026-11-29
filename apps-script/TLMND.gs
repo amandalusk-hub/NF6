@@ -1550,9 +1550,28 @@ function _tlmndBuildWeeklyPdfHtml_() {
     });
     var dir = Math.abs(tIn) > Math.abs(tOut) ? 'in' : 'out';
     var isIEcat = /blue panda|nf europe|nf mde co|nf texas|nf6 tiger|inter-entity/i.test(c.category);
-    if (isIEcat) (dir === 'in' ? ieIn : ieOut).push(c);
-    else if (c.recurring) (dir === 'in' ? recIn : recOut).push(c);
-    else (dir === 'in' ? nonIn : nonOut).push(c);
+    if (isIEcat) {
+      // Inter-entity categories can flow BOTH directions over time
+      // (e.g. NF Texas has 10 months outbound + 1 month inbound). If we
+      // lock the whole category to one section based on historical
+      // totals, the single inbound month shows as a positive number
+      // sitting incongruously in the OUT section. Instead, split the
+      // same category into IN / OUT by per-month sign — each month
+      // appears under the section that matches its own direction.
+      var inCat  = { category: c.category, recurring: c.recurring, months: {}, total: 0 };
+      var outCat = { category: c.category, recurring: c.recurring, months: {}, total: 0 };
+      months.forEach(function(ym) {
+        var v = c.months[ym] || 0;
+        if (v > 0)      { inCat.months[ym]  = v; inCat.total  += v; }
+        else if (v < 0) { outCat.months[ym] = v; outCat.total += v; }
+      });
+      if (inCat.total  !== 0) ieIn.push(inCat);
+      if (outCat.total !== 0) ieOut.push(outCat);
+    } else if (c.recurring) {
+      (dir === 'in' ? recIn : recOut).push(c);
+    } else {
+      (dir === 'in' ? nonIn : nonOut).push(c);
+    }
   });
 
   function fmtCell(v) {
