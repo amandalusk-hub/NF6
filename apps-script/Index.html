@@ -12843,6 +12843,15 @@ function _renderSettings(p) {
         '<button onclick="_settingsAddCondadoAC()" style="background:#0d0f12;color:#fff;border:none;padding:9px 16px;border-radius:5px;font-size:12.5px;cursor:pointer;font-weight:500">Add</button>' +
       '</div>' +
       '<div id="settings-quickfix-condado-ac-result" style="margin-top:8px;display:none;font-size:12px;line-height:1.55"></div>' +
+
+      '<div style="padding:14px 0;border-top:1px solid #f3eedf;display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">' +
+        '<div style="flex:1;min-width:260px">' +
+          '<div style="font-size:13px;font-weight:600;color:#0d0f12">Route NF Texas inbound transfers to Inter-Entity</div>' +
+          '<div style="font-size:11.5px;color:#6b6b73;margin-top:4px;line-height:1.45">Fixes the "Online Transfer from CHK ···5155" inbound (NF USA TX → TLMND) landing in Uncategorized. Adds the missing categorization rule and re-runs categorization so your $15k Nov 16 transfer moves to Inter-Entity → NF Texas automatically.</div>' +
+        '</div>' +
+        '<button onclick="_settingsFixNFTexasInbound()" style="background:#0d0f12;color:#fff;border:none;padding:9px 16px;border-radius:5px;font-size:12.5px;cursor:pointer;font-weight:500">Run</button>' +
+      '</div>' +
+      '<div id="settings-quickfix-nftx-result" style="margin-top:8px;display:none;font-size:12px;line-height:1.55"></div>' +
     '</div>' +
 
     // ─── FO Compliance Calendar picker ────────────────────────────────
@@ -12905,6 +12914,31 @@ function _settingsRunBugSprayFix() {
       el.innerHTML = '<span style="color:#c5221f">' + _esc(err && err.message || err) + '</span>';
     })
     .setBugSprayToQuarterly();
+}
+
+function _settingsFixNFTexasInbound() {
+  var el = document.getElementById('settings-quickfix-nftx-result');
+  if (!el) return;
+  el.style.display = 'block';
+  el.innerHTML = '<span style="color:#6b6b73">Adding rule + re-running categorization…</span>';
+  google.script.run
+    .withSuccessHandler(function(resp) {
+      if (!resp || resp.success === false) {
+        el.innerHTML = '<span style="color:#c5221f">' + _esc((resp && (resp.error || resp.reapplyError)) || 'failed') + '</span>';
+        return;
+      }
+      var lines = [];
+      lines.push(resp.ruleAdded ? '<span style="color:#2e7d32">✓ Rule added</span>' : '<span style="color:#6b6b73">Rule already present</span>');
+      lines.push('Re-categorized ' + resp.categorized + ' transaction' + (resp.categorized === 1 ? '' : 's') + '; ' + resp.uncategorized + ' still uncategorized; ' + resp.skippedManual + ' manual overrides preserved.');
+      lines.push('<span style="color:#6b6b73">Reload the TLMND Cash Flow tab to see the $15k land under Inter-Entity → NF Texas.</span>');
+      el.innerHTML = lines.join('<br>');
+      // If the TLMND tab's already loaded, refresh it so the move shows up immediately.
+      if (typeof loadTLMNDCashFlow === 'function') { try { loadTLMNDCashFlow(); } catch(e) {} }
+    })
+    .withFailureHandler(function(err) {
+      el.innerHTML = '<span style="color:#c5221f">' + _esc(err && err.message || err) + '</span>';
+    })
+    .fixNFTexasInboundAndRecategorize();
 }
 
 function _settingsAddCondadoAC() {

@@ -799,7 +799,8 @@ function seedTLMNDRules() { _requireEditor_();
     // name substring first (catches wires/ACH) then by the internal
     // Chase transfer format as a fallback.
     [15, 'Name', 'contains', 'NF USA TX',                         '', '', 'NF Texas',                    'No',  'TLMND',      '', 'Yes', 'Any NF USA TX movement — catches wires/ACH by name'],
-    [90, 'Name', 'contains', 'Online Transfer to CHK ...5155',    '', '', 'NF Texas',                    'No',  'TLMND',      '', 'Yes', 'TLMND ↔ NF USA TX ···5155 (Chase internal transfer)'],
+    [90, 'Name', 'contains', 'Online Transfer to CHK ...5155',    '', '', 'NF Texas',                    'No',  'TLMND',      '', 'Yes', 'TLMND → NF USA TX ···5155 (outbound Chase internal transfer)'],
+    [90, 'Name', 'contains', 'Online Transfer from CHK ...5155',  '', '', 'NF Texas',                    'No',  'TLMND',      '', 'Yes', 'NF USA TX ···5155 → TLMND (inbound Chase internal transfer)'],
     // NF6 Tiger Capital ···5319 — Chase internal transfer, real inter-entity flow.
     [90, 'Name', 'contains', 'Online Transfer from CHK ...5319',  '', '', 'NF6 Tiger Capital',           'No',  'TLMND',      '', 'Yes', 'NF6 Tiger Capital ···5319 → TLMND (inbound)'],
     [90, 'Name', 'contains', 'Online Transfer to CHK ...5319',    '', '', 'NF6 Tiger Capital',           'No',  'TLMND',      '', 'Yes', 'TLMND → NF6 Tiger Capital ···5319 (outbound)']
@@ -2051,6 +2052,84 @@ function fixWasicaCategoryAndRecategorize() {
   if (ui) ui.alert(msg);
 }
 
+
+// One-click: ensure the "NF USA TX inbound" rule exists in the live
+// TLMND_CATEGORY_RULES sheet, then re-run categorization so uncategorized
+// transfers from NF Texas (···5155) get routed to the Inter-Entity →
+// NF Texas line instead of landing in "(Uncategorized)".
+//
+// Idempotent — if the rule is already there, we just re-run
+// categorization. Safe to re-click.
+function fixNFTexasInboundAndRecategorize() {
+  try {
+    _requireEditor_();
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName('TLMND_CATEGORY_RULES');
+    if (!sheet) return { success: false, error: 'TLMND_CATEGORY_RULES sheet not found. Run Tracker → Seed TLMND Rules first.' };
+    var lastCol = Math.max(sheet.getLastColumn(), TLMND_RULES_HEADERS.length);
+    var hdr = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    var iMatchField = hdr.indexOf('Match Field');
+    var iMatchType  = hdr.indexOf('Match Type');
+    var iPattern    = hdr.indexOf('Pattern');
+    var iCategory   = hdr.indexOf('Category');
+    var iEnabled    = hdr.indexOf('Enabled');
+    if (iPattern < 0 || iCategory < 0) {
+      return { success: false, error: 'TLMND_CATEGORY_RULES is missing Pattern / Category columns.' };
+    }
+
+    var PATTERN = 'Online Transfer from CHK ...5155';
+    var CATEGORY = 'NF Texas';
+    var exists = false;
+    if (sheet.getLastRow() >= 2) {
+      var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, lastCol).getValues();
+      for (var i = 0; i < data.length; i++) {
+        var p = String(data[i][iPattern] || '').trim();
+        var c = String(data[i][iCategory] || '').trim();
+        if (p === PATTERN && c === CATEGORY) { exists = true; break; }
+      }
+    }
+
+    var ruleAdded = false;
+    if (!exists) {
+      var row = new Array(hdr.length).fill('');
+      hdr.forEach(function(h, idx) {
+        switch (h) {
+          case 'Priority':      row[idx] = 90; break;
+          case 'Match Field':   row[idx] = 'Name'; break;
+          case 'Match Type':    row[idx] = 'contains'; break;
+          case 'Pattern':       row[idx] = PATTERN; break;
+          case 'Category':      row[idx] = CATEGORY; break;
+          case 'Recurring':     row[idx] = 'No'; break;
+          case 'Entity Tag':    row[idx] = 'TLMND'; break;
+          case 'Exclude':       row[idx] = ''; break;
+          case 'Enabled':       row[idx] = 'Yes'; break;
+          case 'Notes':         row[idx] = 'NF USA TX ···5155 → TLMND (inbound Chase internal transfer)'; break;
+          case 'Source Filter': row[idx] = ''; break;
+        }
+      });
+      sheet.appendRow(row);
+      ruleAdded = true;
+    }
+
+    // Now re-run categorization so the existing uncategorized Nov 16 txn
+    // (and any other matching ones) land in NF Texas.
+    var reapply = {};
+    try { reapply = applyTLMNDRules() || {}; }
+    catch (e) { reapply = { success: false, error: String(e && e.message || e) }; }
+
+    return {
+      success:        reapply.success !== false,
+      ruleAdded:      ruleAdded,
+      ruleAlreadyThere: !ruleAdded,
+      categorized:    reapply.categorized || 0,
+      uncategorized:  reapply.uncategorized || 0,
+      skippedManual:  reapply.skippedManual || 0,
+      reapplyError:   reapply.error || ''
+    };
+  } catch (e) {
+    return { success: false, error: String(e && e.message || e) };
+  }
+}
 
 // Diagnostic: dump every uncategorized inflow > $500 in the last 90 days
 // so we can see the exact Plaid Name field and build the right rule. Prints
