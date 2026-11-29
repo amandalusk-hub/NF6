@@ -14,9 +14,20 @@ header{position:sticky;top:0;z-index:100;background:#0d2137;color:#fff;padding:0
 .header-inner{display:flex;align-items:center;justify-content:space-between;height:56px}
 .header-title{font-size:18px;font-weight:600;letter-spacing:.3px}
 .header-date{font-size:13px;opacity:.7}
-/* Nav */
-nav{background:#0d2137;display:flex;gap:0;border-top:1px solid rgba(255,255,255,.1)}
-.tab-btn{background:none;border:none;color:rgba(255,255,255,.65);padding:12px 20px;cursor:pointer;font-size:13px;font-weight:500;border-bottom:3px solid transparent;transition:.2s;white-space:nowrap}
+/* Nav — horizontally scrollable so every tab is reachable on phones
+   where 15 tabs don't fit on one row (⚙ Settings was permanently
+   off-screen before). overflow-x: auto enables native swipe on
+   touch; scrollbar is hidden so it doesn't add a visible bar on
+   desktop. On narrow screens a thin blue indicator bar is kept at
+   the bottom so the row still looks like a tab strip. */
+nav{
+  background:#0d2137;display:flex;gap:0;border-top:1px solid rgba(255,255,255,.1);
+  overflow-x:auto;overflow-y:hidden;
+  -webkit-overflow-scrolling:touch;
+  scrollbar-width:none;
+}
+nav::-webkit-scrollbar{display:none}
+.tab-btn{background:none;border:none;color:rgba(255,255,255,.65);padding:12px 20px;cursor:pointer;font-size:13px;font-weight:500;border-bottom:3px solid transparent;transition:.2s;white-space:nowrap;flex-shrink:0}
 .tab-btn:hover{color:#fff}
 .tab-btn.active{color:#fff;border-bottom-color:#4fc3f7}
 .qb-report-tab{background:none;border:none;color:#5f7791;padding:10px 16px;cursor:pointer;font-size:13px;font-weight:500;border-bottom:3px solid transparent;transition:.2s;white-space:nowrap;margin-bottom:-2px}
@@ -2949,6 +2960,13 @@ function onDataLoaded(d){
 function switchTab(name){
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
   document.querySelectorAll('.tab-panel').forEach(p=>p.classList.toggle('active',p.id==='tab-'+name));
+  // Scroll the active tab button into view inside the horizontally
+  // scrolling nav so tabs far from the start (e.g. ⚙ Settings) are
+  // visible after a programmatic switch on mobile.
+  var activeBtn = document.querySelector('.tab-btn.active');
+  if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+    try { activeBtn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' }); } catch(e) {}
+  }
   if(name==='balance')  renderBalanceHistory();
   if(name==='orgchart') loadAndRenderOrgChart();
   if(name==='history')  ensureHistoryLoaded();
