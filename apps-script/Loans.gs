@@ -1112,6 +1112,11 @@ function addManualLoanPayment(loanId, dateStr, amount, notes, principal, interes
   sheet.appendRow(row);
   var splitNote = type === 'missed' ? ' [MISSED]' : ((pVal !== '' && iVal !== '') ? ' (P $' + pVal + ' / I $' + iVal + ')' : '');
   _logAudit_('addManualPayment', 'loan', loanId, '', 'Manual payment: ' + dateStr + ' $' + amt + splitNote + (notes ? ' — ' + notes : ''));
+  // getLoansStatus is cached (loansStatus_v1) with a 30s TTL. Without
+  // busting it, a freshly-linked Plaid payment doesn't show up as
+  // received on the loan for up to 30 seconds — which looks like
+  // "nothing happened" from the UI.
+  try { if (typeof _invalidateReadCache_ === 'function') _invalidateReadCache_(['loansStatus_v1', 'fullData_v1']); } catch(e) {}
   return { success: true, id: id };
 }
 
@@ -1124,6 +1129,7 @@ function deleteManualLoanPayment(id) {
     if (String(vals[i][0]) === String(id)) {
       _logAudit_('deleteManualPayment', 'loan', vals[i][1], '', 'Removed manual payment: ' + id);
       sheet.deleteRow(i + 2);
+      try { if (typeof _invalidateReadCache_ === 'function') _invalidateReadCache_(['loansStatus_v1', 'fullData_v1']); } catch(e) {}
       return { success: true };
     }
   }
