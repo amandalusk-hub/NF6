@@ -3504,10 +3504,20 @@ function _pickLinkPlaidCandidate(idx) {
   if (!confirm('Link this Plaid transaction to payment #' + s.row.n + '?\n\n' +
                c.date + '  ' + fmtUSD(c.amount) + '\n' +
                (c.name || '') + (c.merchant ? ' · ' + c.merchant : '') + '\n\n' +
-               'This records it as a manual payment with a note linking back to the Plaid row.')) return;
+               'This records it as a manual payment on ' + s.row.dueDate +
+               ' (the scheduled date) so it attaches to row #' + s.row.n + '. The actual Plaid date is kept in the notes.')) return;
+  // IMPORTANT: use the SCHEDULED due date (s.row.dueDate), not the Plaid
+  // transaction's actual date. The schedule matcher attributes manual
+  // payments to the closest scheduled row by date, so dating the manual
+  // payment on the Plaid txn's actual date can snap it to the wrong row
+  // (e.g. a Nov 29 Plaid wire for the Dec 1 payment would land on Nov 1
+  // instead). Using dueDate anchors it reliably to the row the user
+  // clicked Link Plaid from. The actual Plaid date is preserved in the
+  // notes for audit.
   var notes = 'Linked from Plaid: ' + (c.name || '') +
               (c.merchant && c.merchant !== c.name ? ' · ' + c.merchant : '') +
-              ' [' + c.account + ']';
+              ' [' + c.account + ']' +
+              ' (actual date ' + c.date + ')';
   showLoading(true);
   google.script.run
     .withSuccessHandler(function(res) {
@@ -3521,7 +3531,7 @@ function _pickLinkPlaidCandidate(idx) {
       }
     })
     .withFailureHandler(function(e){ showLoading(false); toast(e.message || 'Failed', 'error'); })
-    .addManualLoanPayment(s.loanId, c.date, c.amount, notes, null, null, 'received');
+    .addManualLoanPayment(s.loanId, s.row.dueDate, c.amount, notes, null, null, 'received');
 }
 
 function saveManualPaymentClick(loanId) {
