@@ -1219,11 +1219,43 @@ body.read-only .btn-secondary[onclick*="close"]{ display:inline-flex !important;
         <input id="prop-classify-notes" type="text" placeholder="e.g. Guest deposit for Oct 2027 stay" style="width:100%;padding:8px;border:1px solid #c0ccd8;border-radius:5px;font-size:14px">
       </div>
     </div>
-    <div class="modal-footer" style="justify-content:space-between">
-      <button class="btn" onclick="_excludePropTxnFromProperty()" title="This charge is for a different property on the same shared account (e.g. shared Oriental 0451). Drops it from this property's report without changing the transaction itself." style="background:#fff3cd;color:#8a5f00;border:1px solid #ffe08a;font-size:12px">Not this property</button>
+    <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn" onclick="_excludePropTxnFromProperty()" title="This charge is for a different property on the same shared account (e.g. shared Oriental 0451). Drops it from this property's report without changing the transaction itself." style="background:#fff3cd;color:#8a5f00;border:1px solid #ffe08a;font-size:12px">Not this property</button>
+        <button class="btn" onclick="_openSplitPropTxnModal()" title="Split this transaction into multiple pieces (different categories, different report months). Useful when one Alma deposit covers both a reimbursement and rental income, or when a deposit lands in a month different from the activity it covers." style="background:#e0f2fe;color:#01579b;border:1px solid #81d4fa;font-size:12px">Split transaction</button>
+      </div>
       <div>
         <button class="btn btn-secondary" onclick="closeModal('prop-classify-modal')">Cancel</button>
         <button class="btn btn-primary" onclick="_savePropClassification()">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Split Transaction Modal — breaks one Plaid txn into N pieces with
+     their own amount, category, subcategory and optional "Report Month"
+     override. When ≥1 split exists for a (txn, property) pair, splits
+     replace the single-category override on the report. -->
+<div class="modal-overlay" id="prop-split-modal">
+  <div class="modal" style="max-width:720px">
+    <div class="modal-header">
+      <div class="modal-title">Split Transaction</div>
+      <button class="modal-close" onclick="closeModal('prop-split-modal')">x</button>
+    </div>
+    <div class="modal-body">
+      <div id="prop-split-txn-info" style="background:#f8f9ff;border:1px solid #d4dde8;border-radius:6px;padding:10px 12px;margin-bottom:14px;font-size:12px;color:#0d2137"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div style="font-size:12px;color:#5f7791">Each split has its own amount, category, and optional "report in month" override. Amounts should sum to the transaction total (warning if they don't).</div>
+        <button class="btn btn-secondary" onclick="_addSplitRow()" style="padding:5px 12px;font-size:12px;white-space:nowrap">+ Add split</button>
+      </div>
+      <div id="prop-split-rows" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px"></div>
+      <div id="prop-split-sum" style="padding:8px 12px;border-top:1px solid #e8ecf1;font-size:12px;color:#5f7791;text-align:right"></div>
+    </div>
+    <div class="modal-footer" style="justify-content:space-between">
+      <button class="btn" onclick="_clearPropTxnSplits()" title="Delete all splits for this transaction and fall back to a single automatic category." style="background:#fff3cd;color:#8a5f00;border:1px solid #ffe08a;font-size:12px">Clear splits</button>
+      <div>
+        <button class="btn btn-secondary" onclick="closeModal('prop-split-modal')">Cancel</button>
+        <button class="btn btn-primary" onclick="_savePropTxnSplits()">Save splits</button>
       </div>
     </div>
   </div>
@@ -10420,6 +10452,188 @@ function _removeManualFromReport(txnId) {
     })
     .withFailureHandler(function(e) { toast(e.message || String(e), 'error'); })
     .deletePropertyManual(rowId);
+}
+
+// ─── Split Transaction ─────────────────────────────────────────────────────
+// State holds the txn being split + an in-memory array of split rows so
+// Add / Remove / edit cycles don't need server round-trips. Saved
+// atomically via setPropertyTxnSplits — replaces the existing set.
+var _splitState = { txnId: null, txn: null, splits: [] };
+
+function _openSplitPropTxnModal() {
+  var txnId = _propsState.currentClassifyTxnId;
+  if (!txnId) { toast('No transaction loaded', 'error'); return; }
+  var sid = String(txnId);
+  if (sid.indexOf('recurring:') === 0 || sid.indexOf('manual:') === 0 || sid.indexOf('split:') === 0) {
+    toast('This line is virtual, not a real Plaid transaction — splits don\'t apply.', 'error');
+    return;
+  }
+  // Find the raw txn in currentCategorized so we can show its total.
+  var txn = (_propsState.currentCategorized || []).find(function(t) { return String(t.id) === sid; });
+  _splitState.txnId = txnId;
+  _splitState.txn = txn || null;
+  _splitState.splits = [];
+  // Load any existing splits from the server; while that's in flight,
+  // close the classify modal + show the split one with a loading row.
+  closeModal('prop-classify-modal');
+  var info = document.getElementById('prop-split-txn-info');
+  if (info && txn) {
+    info.innerHTML =
+      '<div style="font-weight:600;color:#0d2137;margin-bottom:4px">' + esc(txn.name || '(no name)') + '</div>' +
+      '<div style="color:#5f7791">' + esc(txn.date || '') + ' · ' + esc(txn.account || '') + ' · total <span style="font-weight:700;color:' + (txn.amount >= 0 ? '#1e8e3e' : '#c5221f') + '">' + _fmtPropAccounting(txn.amount) + '</span></div>';
+  }
+  document.getElementById('prop-split-rows').innerHTML = '<div style="color:#5f7791;font-size:12px;padding:10px">Loading existing splits…</div>';
+  document.getElementById('prop-split-sum').innerHTML = '';
+  openModal('prop-split-modal');
+  google.script.run
+    .withSuccessHandler(function(resp) {
+      if (resp && resp.success && resp.splits && resp.splits.length) {
+        _splitState.splits = resp.splits.map(function(s) {
+          return {
+            amount:      Number(s.amount) || 0,
+            category:    s.category || '',
+            subcategory: s.subcategory || '',
+            reportMonth: s.reportMonth || '',
+            notes:       s.notes || ''
+          };
+        });
+      } else {
+        // Seed with two empty rows so the user starts with a clean canvas.
+        _splitState.splits = [ _blankSplit_(), _blankSplit_() ];
+      }
+      _renderSplitRows();
+    })
+    .withFailureHandler(function(e) {
+      _splitState.splits = [ _blankSplit_(), _blankSplit_() ];
+      _renderSplitRows();
+      toast('Couldn\'t load existing splits: ' + (e.message || e), 'error');
+    })
+    .getPropertyTxnSplits(_splitState.txnId, _propsState.currentPropertyId);
+}
+
+function _blankSplit_() {
+  return { amount: 0, category: '', subcategory: '', reportMonth: '', notes: '' };
+}
+
+function _addSplitRow() {
+  // Default new row amount to the remaining unassigned total so the
+  // common case (one line for the remainder) is one click.
+  var txnTotal = _splitState.txn ? Number(_splitState.txn.amount) || 0 : 0;
+  var assigned = _splitState.splits.reduce(function(s, r) { return s + (Number(r.amount) || 0); }, 0);
+  var remainder = Math.round((txnTotal - assigned) * 100) / 100;
+  var row = _blankSplit_();
+  if (remainder) row.amount = remainder;
+  _splitState.splits.push(row);
+  _renderSplitRows();
+}
+
+function _removeSplitRow(idx) {
+  _splitState.splits.splice(idx, 1);
+  if (_splitState.splits.length === 0) _splitState.splits.push(_blankSplit_());
+  _renderSplitRows();
+}
+
+function _renderSplitRows() {
+  var el = document.getElementById('prop-split-rows');
+  if (!el) return;
+  el.innerHTML = _splitState.splits.map(function(r, i) {
+    return (
+      '<div style="border:1px solid #e8ecf1;border-radius:6px;padding:10px 12px;background:#fafbfc">' +
+        '<div style="display:grid;grid-template-columns:120px 1fr 1fr 120px auto;gap:8px;align-items:end">' +
+          '<div>' +
+            '<label style="display:block;color:#5f7791;font-size:10.5px;font-weight:600;margin-bottom:3px">Amount</label>' +
+            '<input type="number" step="0.01" value="' + esc(String(r.amount)) + '" onchange="_updateSplit(' + i + ',\'amount\',this.value)" style="width:100%;padding:6px 8px;border:1px solid #c0ccd8;border-radius:4px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;text-align:right">' +
+          '</div>' +
+          '<div>' +
+            '<label style="display:block;color:#5f7791;font-size:10.5px;font-weight:600;margin-bottom:3px">Category</label>' +
+            '<select onchange="_updateSplit(' + i + ',\'category\',this.value)" style="width:100%;padding:6px 8px;border:1px solid #c0ccd8;border-radius:4px;font-size:13px">' +
+              '<option value=""' + (!r.category ? ' selected' : '') + '>— pick —</option>' +
+              ['Revenue','Direct Cost','Operating Expense','Debt Service','Pass-through','Reimbursement','Internal Transfer'].map(function(c) {
+                return '<option value="' + esc(c) + '"' + (r.category === c ? ' selected' : '') + '>' + esc(c) + '</option>';
+              }).join('') +
+            '</select>' +
+          '</div>' +
+          '<div>' +
+            '<label style="display:block;color:#5f7791;font-size:10.5px;font-weight:600;margin-bottom:3px">Subcategory</label>' +
+            '<input type="text" value="' + esc(r.subcategory) + '" placeholder="e.g. Rental Income (Alma)" onchange="_updateSplit(' + i + ',\'subcategory\',this.value)" style="width:100%;padding:6px 8px;border:1px solid #c0ccd8;border-radius:4px;font-size:13px">' +
+          '</div>' +
+          '<div>' +
+            '<label style="display:block;color:#5f7791;font-size:10.5px;font-weight:600;margin-bottom:3px" title="Blank = use the transaction\'s own date-month. Set YYYY-MM to count this split toward a different month\'s report.">Report month</label>' +
+            '<input type="month" value="' + esc(r.reportMonth) + '" onchange="_updateSplit(' + i + ',\'reportMonth\',this.value)" style="width:100%;padding:6px 8px;border:1px solid #c0ccd8;border-radius:4px;font-size:13px">' +
+          '</div>' +
+          '<div>' +
+            '<button onclick="_removeSplitRow(' + i + ')" title="Remove this split" style="padding:6px 10px;border:1px solid #f1d6d6;background:#fff;color:#c5221f;border-radius:4px;cursor:pointer;font-size:16px;line-height:1">✕</button>' +
+          '</div>' +
+        '</div>' +
+        '<div style="margin-top:6px">' +
+          '<input type="text" value="' + esc(r.notes) + '" placeholder="Notes for this split (optional) — e.g. &quot;Nov Alma income&quot; or &quot;refund to Mike for pool pump&quot;" onchange="_updateSplit(' + i + ',\'notes\',this.value)" style="width:100%;padding:6px 8px;border:1px solid #e8ecf1;border-radius:4px;font-size:12px;color:#5f7791">' +
+        '</div>' +
+      '</div>'
+    );
+  }).join('');
+  _updateSplitSum();
+}
+
+function _updateSplit(idx, field, value) {
+  if (!_splitState.splits[idx]) return;
+  if (field === 'amount') _splitState.splits[idx].amount = Number(value) || 0;
+  else _splitState.splits[idx][field] = String(value || '');
+  if (field === 'amount') _updateSplitSum();
+}
+
+function _updateSplitSum() {
+  var el = document.getElementById('prop-split-sum');
+  if (!el) return;
+  var txnTotal = _splitState.txn ? Number(_splitState.txn.amount) || 0 : 0;
+  var sum = _splitState.splits.reduce(function(s, r) { return s + (Number(r.amount) || 0); }, 0);
+  var diff = Math.round((txnTotal - sum) * 100) / 100;
+  var diffColor = Math.abs(diff) < 0.005 ? '#1e8e3e' : '#c5221f';
+  el.innerHTML =
+    'Transaction total: <span style="font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:600">' + _fmtPropAccounting(txnTotal) + '</span>' +
+    '  ·  Splits sum: <span style="font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:600">' + _fmtPropAccounting(sum) + '</span>' +
+    '  ·  <span style="color:' + diffColor + ';font-weight:600">Diff: ' + _fmtPropAccounting(diff) + '</span>';
+}
+
+function _savePropTxnSplits() {
+  var txnId = _splitState.txnId;
+  var propertyId = _propsState.currentPropertyId;
+  if (!txnId || !propertyId) { toast('Missing context', 'error'); return; }
+  var clean = _splitState.splits.filter(function(r) { return r && (r.amount || r.category || r.subcategory); });
+  if (clean.length === 0) {
+    if (!confirm('No splits defined — this will clear any existing splits for this transaction. Continue?')) return;
+  }
+  // Warn if the sum doesn't match (but still allow save).
+  var txnTotal = _splitState.txn ? Number(_splitState.txn.amount) || 0 : 0;
+  var sum = clean.reduce(function(s, r) { return s + (Number(r.amount) || 0); }, 0);
+  var diff = Math.round((txnTotal - sum) * 100) / 100;
+  if (Math.abs(diff) >= 0.01) {
+    if (!confirm('Splits sum to ' + _fmtPropAccounting(sum) + ' but the transaction is ' + _fmtPropAccounting(txnTotal) + ' (off by ' + _fmtPropAccounting(diff) + '). Save anyway?')) return;
+  }
+  google.script.run
+    .withSuccessHandler(function(resp) {
+      if (resp && resp.success === false) { toast(resp.error || 'Save failed', 'error'); return; }
+      closeModal('prop-split-modal');
+      toast('✓ Saved ' + (resp && resp.count != null ? resp.count : clean.length) + ' split' + (clean.length === 1 ? '' : 's'));
+      _loadPropertyReport();
+    })
+    .withFailureHandler(function(e) { toast(e.message || String(e), 'error'); })
+    .setPropertyTxnSplits(txnId, propertyId, clean);
+}
+
+function _clearPropTxnSplits() {
+  var txnId = _splitState.txnId;
+  var propertyId = _propsState.currentPropertyId;
+  if (!txnId || !propertyId) return;
+  if (!confirm('Clear all splits for this transaction? It will fall back to a single automatic category on the report.')) return;
+  google.script.run
+    .withSuccessHandler(function(resp) {
+      if (resp && resp.success === false) { toast(resp.error || 'Failed', 'error'); return; }
+      closeModal('prop-split-modal');
+      toast('✓ Splits cleared');
+      _loadPropertyReport();
+    })
+    .withFailureHandler(function(e) { toast(e.message || String(e), 'error'); })
+    .setPropertyTxnSplits(txnId, propertyId, []);
 }
 
 // "Not this property": tag the transaction as Excluded for the current

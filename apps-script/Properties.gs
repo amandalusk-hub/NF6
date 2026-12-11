@@ -121,6 +121,29 @@ var PROPERTY_TXN_OVERRIDES_HEADERS = [
   'Entered At'
 ];
 
+// Transaction SPLITS — when one Plaid deposit covers more than one thing
+// (e.g. an Alma lump sum that's partly Mike's reimbursement + partly
+// rental income), or when a deposit lands in a different month than the
+// activity it covers (Alma pays on Dec 1 for November bookings), Amanda
+// splits the single transaction into N virtual lines. Each line has its
+// own amount, category, and optional "Report Month" override that lets
+// the dollars count toward a month different from the transaction's
+// actual Date. When at least one split exists for a (Transaction ID,
+// Property ID) pair, the splits REPLACE the single auto-categorization
+// on the report. Delete every split for a txn to revert to auto.
+var PROPERTY_TXN_SPLITS_HEADERS = [
+  'Transaction ID',           // Plaid txn ID from TLMND_TRANSACTIONS
+  'Property ID',
+  'Split Index',              // 1-based ordinal within this (txn, property) group
+  'Amount',                   // Signed. Negative = outflow. Splits should sum to the txn's total.
+  'Category',                 // Same vocab as PROPERTY_RULES / overrides.
+  'Subcategory',
+  'Report Month',             // 'YYYY-MM' override. Blank = count in the txn's own date-month.
+  'Notes',
+  'Entered By',
+  'Entered At'
+];
+
 // Per-reservation classification overrides. Google Calendar is the source
 // of truth for who's at the property on what dates, but a plain title like
 // "Dorado - Brandon" doesn't tell us whether Brandon is a paying guest or
@@ -168,6 +191,7 @@ function ensurePropertiesSheets_() {
   _ensurePropertySheet_('PROPERTY_RULES', PROPERTY_RULES_HEADERS);
   _ensurePropertySheet_('PROPERTY_MANUAL', PROPERTY_MANUAL_HEADERS);
   _ensurePropertySheet_('PROPERTY_TXN_OVERRIDES', PROPERTY_TXN_OVERRIDES_HEADERS);
+  _ensurePropertySheet_('PROPERTY_TXN_SPLITS', PROPERTY_TXN_SPLITS_HEADERS);
   _ensurePropertySheet_('PROPERTY_RESERVATION_OVERRIDES', PROPERTY_RESERVATION_OVERRIDES_HEADERS);
   _ensurePropertySheet_('PROPERTY_RECURRING', PROPERTY_RECURRING_HEADERS);
 }
@@ -677,6 +701,122 @@ function _getPropertyTxnOverrides_(propertyId) {
   return map;
 }
 
+// Per-transaction SPLITS: when a single Plaid deposit covers more than
+// one bucket (e.g. an Alma lump sum that is partly a reimbursement to
+// Mike + partly rental income), or needs to count against a different
+// month than its actual deposit date (Alma pays on Dec 1 for November
+// bookings), the user records N splits for the (txn, property) pair.
+// Returns a map: { txnId: [ {amount, category, subcategory, reportMonth, notes, idx}, ... ] }
+// Only non-empty rows are included; a txn with zero splits falls back
+// to the single-override / rule path in getPropertyMonthlyReport.
+function _getPropertyTxnSplits_(propertyId) {
+  var rows = _getPropertySheetRows_('PROPERTY_TXN_SPLITS', PROPERTY_TXN_SPLITS_HEADERS);
+  var map = {};
+  rows.forEach(function(r) {
+    if (String(r['Property ID']) !== String(propertyId)) return;
+    var txnId = String(r['Transaction ID'] || '');
+    if (!txnId) return;
+    var rpt = r['Report Month'];
+    var rptIso = '';
+    if (rpt instanceof Date) {
+      rptIso = Utilities.formatDate(rpt, 'UTC', 'yyyy-MM');
+    } else if (rpt) {
+      rptIso = String(rpt).trim().substring(0, 7);
+    }
+    (map[txnId] = map[txnId] || []).push({
+      idx:         Number(r['Split Index']) || (map[txnId] ? map[txnId].length + 1 : 1),
+      amount:      Number(r['Amount']) || 0,
+      category:    String(r['Category'] || ''),
+      subcategory: String(r['Subcategory'] || ''),
+      reportMonth: rptIso,
+      notes:       String(r['Notes'] || '')
+    });
+  });
+  Object.keys(map).forEach(function(k) {
+    map[k].sort(function(a, b) { return a.idx - b.idx; });
+  });
+  return map;
+}
+
+// Web-callable: return the current splits for one (txn, property) pair,
+// used by the UI to pre-fill the Split Transaction modal when editing
+// existing splits.
+function getPropertyTxnSplits(txnId, propertyId) {
+  try {
+    var all = _getPropertyTxnSplits_(propertyId);
+    return { success: true, splits: all[String(txnId)] || [] };
+  } catch (e) {
+    return { success: false, error: String(e && e.message || e), splits: [] };
+  }
+}
+
+// Web-callable: REPLACE all splits for one (txn, property) pair atomically.
+// Deletes any existing split rows for that pair, then writes the new
+// list. Passing an empty array deletes the splits entirely and the txn
+// falls back to the single-override / rule path.
+//
+// Each split in `splits` is { amount, category, subcategory, reportMonth, notes }.
+// amount is signed and numeric; the rest are strings. reportMonth is
+// 'YYYY-MM' or '' to inherit the txn's own date-month.
+//
+// Does NOT validate that split amounts sum to the txn total — the UI
+// warns if they don't but allows the save (sometimes a split
+// intentionally doesn't cover the whole deposit, e.g. a partial
+// reimbursement where the rest is a running balance adjustment).
+function setPropertyTxnSplits(txnId, propertyId, splits) {
+  try {
+    _requireEditor_();
+    var sid = String(txnId || '');
+    if (!sid) return { success: false, error: 'Missing transaction id.' };
+    if (sid.indexOf('recurring:') === 0 || sid.indexOf('manual:') === 0 || sid.indexOf('split:') === 0) {
+      return { success: false, error: 'This line is virtual, not a real Plaid transaction — splits don\'t apply here.' };
+    }
+    ensurePropertiesSheets_();
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('PROPERTY_TXN_SPLITS');
+    if (!sheet) return { success: false, error: 'PROPERTY_TXN_SPLITS sheet missing.' };
+    var lastCol = Math.max(sheet.getLastColumn(), PROPERTY_TXN_SPLITS_HEADERS.length);
+    var hdr = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    var iTxn  = hdr.indexOf('Transaction ID');
+    var iProp = hdr.indexOf('Property ID');
+
+    // Delete existing rows for this (txn, property). Walk bottom-up so
+    // row indices stay valid as we remove.
+    if (sheet.getLastRow() >= 2) {
+      var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, lastCol).getValues();
+      for (var r = data.length - 1; r >= 0; r--) {
+        if (String(data[r][iTxn]) === String(txnId) && String(data[r][iProp]) === String(propertyId)) {
+          sheet.deleteRow(r + 2);
+        }
+      }
+    }
+
+    // Validate + append.
+    var clean = Array.isArray(splits) ? splits : [];
+    clean = clean.filter(function(s) { return s && (s.amount || s.category || s.subcategory); });
+    var writer = _currentUserEmail_();
+    var now = new Date();
+    clean.forEach(function(s, i) {
+      var row = {
+        'Transaction ID': String(txnId),
+        'Property ID':    String(propertyId),
+        'Split Index':    i + 1,
+        'Amount':         Number(s.amount) || 0,
+        'Category':       String(s.category || ''),
+        'Subcategory':    String(s.subcategory || ''),
+        'Report Month':   String(s.reportMonth || '').trim(),
+        'Notes':          String(s.notes || ''),
+        'Entered By':     writer,
+        'Entered At':     now
+      };
+      _writePropertyRow_('PROPERTY_TXN_SPLITS', PROPERTY_TXN_SPLITS_HEADERS, row);
+    });
+    try { if (typeof _invalidateReadCache_ === 'function') _invalidateReadCache_(['propertyPortfolio_v1']); } catch(e) {}
+    return { success: true, count: clean.length };
+  } catch (e) {
+    return { success: false, error: String(e && e.message || e) };
+  }
+}
+
 // Web-callable: set a per-transaction override. Overwrites any prior override
 // for the same (txn, property) pair. Amanda calls this from the "Needs Review"
 // queue in the UI when she wants a one-off classification without a rule.
@@ -1018,12 +1158,50 @@ function getPropertyMonthlyReport(propertyId, year, month) {
   var monthKey   = Utilities.formatDate(monthStart, 'UTC', 'yyyy-MM');
 
   // 1. Bank transactions ↔ rules.
+  //
+  // We pull a WIDER window than this report's month because splits may
+  // re-attribute a transaction to a different month. Example: Alma
+  // deposits Dec 1 for November bookings — the user records splits with
+  // Report Month = '2026-11' so those dollars count on November's
+  // report, not December's. Three months before and after is enough
+  // for typical "paid next month" or "prepaid this month" patterns.
   var rules = getPropertyRules(propertyId);
-  var txns  = _getPropertyTransactions_(prop, monthStart, new Date(monthEnd.getTime() - 1));
+  var wideStart = new Date(Date.UTC(year, month - 1 - 3, 1));
+  var wideEnd   = new Date(Date.UTC(year, month + 3, 1));
+  var wideTxns  = _getPropertyTransactions_(prop, wideStart, new Date(wideEnd.getTime() - 1));
   var overrides = _getPropertyTxnOverrides_(propertyId);
+  var splits    = _getPropertyTxnSplits_(propertyId);
   var categorized = [];
   var needsReview = [];
-  txns.forEach(function(t) {
+  wideTxns.forEach(function(t) {
+    var txnMonth = Utilities.formatDate(t.date, 'UTC', 'yyyy-MM');
+    var txnSplits = splits[t.id];
+    if (txnSplits && txnSplits.length) {
+      // Splits replace single-categorization. Each split is its own
+      // virtual line item, attributed to its own report month (or the
+      // txn's date-month by default). Only splits belonging to the
+      // current report month land in this report.
+      txnSplits.forEach(function(s) {
+        var effMonth = s.reportMonth || txnMonth;
+        if (effMonth !== monthKey) return;
+        if (String(s.category).toLowerCase() === 'excluded') return;
+        categorized.push({
+          id:          t.id + ':split:' + s.idx,
+          date:        t.date,
+          dateIso:     t.dateIso,
+          account:     t.account,
+          name:        t.name + (s.notes ? '  —  ' + s.notes : ''),
+          merchant:    t.merchant,
+          amount:      s.amount,
+          category:    s.category,
+          subcategory: s.subcategory,
+          source:      'split'
+        });
+      });
+      return;
+    }
+    // No splits — must be in the actual report month to count.
+    if (txnMonth !== monthKey) return;
     var ovr = overrides[t.id];
     if (ovr && (ovr.category || ovr.subcategory)) {
       // "Excluded" = this transaction belongs to a different property on
