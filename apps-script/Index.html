@@ -505,29 +505,31 @@ body.read-only .btn-secondary[onclick*="close"]{ display:inline-flex !important;
     </div>
   </div>
 
-  <!-- Org Chart — static PDF embed. Replaces the old Google-Charts auto-
-       layout (which was out of date against the current MN Structure PDF
-       that Mike maintains in Keynote). loadOrgChartPdf() lazy-loads the
-       PDF bytes from the server on first tab switch, then caches them in
-       a data URL so subsequent switches are instant. "Open in new tab"
-       falls back for mobile browsers that won't render PDFs in an
-       iframe. -->
+  <!-- Org Chart — static MN Structure PDF rendered inline via PDF.js.
+       Apps Script's sandboxed iframe refuses to render PDFs through
+       the browser's native viewer, so we draw each page to a canvas
+       using Mozilla's PDF.js library (loaded lazily from cdnjs the
+       first time the tab opens). "Open in new tab" stays as a
+       secondary action so Amanda can view the real PDF when she
+       needs to print, annotate, or share. -->
   <div class="tab-panel" id="tab-orgchart">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <h2 style="margin:0;font-size:16px;color:#0d2137">Entity Structure</h2>
-        <span style="font-size:11px;color:#7a8ba8">MN Structure (current)</span>
+        <span style="font-size:11px;color:#7a8ba8">MN Structure · maintained by Mike</span>
       </div>
-      <div style="display:flex;gap:8px">
-        <a id="orgchart-pdf-newtab" href="#" target="_blank" rel="noopener" style="display:none;background:#0d2137;color:#fff;border:none;padding:8px 14px;border-radius:5px;font-size:12.5px;font-weight:500;text-decoration:none">Open in new tab</a>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button onclick="_orgChartZoom(-0.15)" title="Zoom out" style="padding:6px 10px;border:1px solid #c0ccd8;background:#fff;border-radius:4px;cursor:pointer;font-size:14px;font-weight:700;line-height:1">−</button>
+        <button onclick="_orgChartZoom(0)" title="Fit to width" style="padding:6px 10px;border:1px solid #c0ccd8;background:#fff;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600">Fit</button>
+        <button onclick="_orgChartZoom(0.15)" title="Zoom in" style="padding:6px 10px;border:1px solid #c0ccd8;background:#fff;border-radius:4px;cursor:pointer;font-size:14px;font-weight:700;line-height:1">+</button>
+        <a id="orgchart-pdf-newtab" href="#" target="_blank" rel="noopener" style="display:none;background:#0d2137;color:#fff;padding:8px 14px;border-radius:5px;font-size:12.5px;font-weight:500;text-decoration:none;margin-left:6px">Open in new tab</a>
       </div>
     </div>
-    <div id="orgchart-pdf-wrap" style="width:100%;height:calc(100vh - 180px);background:#fff;border-radius:12px;border:1px solid #dfe6ee;overflow:hidden;position:relative">
-      <div id="orgchart-pdf-loading" style="padding:60px 20px;text-align:center;color:#7a8ba8">
+    <div id="orgchart-pdf-container" style="width:100%;height:calc(100vh - 180px);background:#fff;border:1px solid #dfe6ee;border-radius:12px;overflow:auto;padding:20px;text-align:center">
+      <div id="orgchart-pdf-loading" style="padding:60px 20px;color:#7a8ba8">
         <div style="font-size:14px">Loading org chart PDF…</div>
         <div style="font-size:12px;margin-top:6px">~150 KB · first time only</div>
       </div>
-      <iframe id="orgchart-pdf-iframe" style="display:none;width:100%;height:100%;border:none" title="Entity Structure PDF"></iframe>
     </div>
   </div>
 
@@ -5110,54 +5112,131 @@ function ensureHistoryLoaded(callback) {
 
 // -- Org Chart --------------------------------------------------------------
 let _ocLoaded = false;
-// Org Chart tab now embeds a static PDF (MN Structure) that Mike
-// maintains outside this app. Lazy-loads the PDF on first tab switch
-// and caches a Blob URL so subsequent switches are instant.
-//
-// Chrome refuses to render `data:application/pdf;base64,...` in an
-// iframe (security policy — it would let embedded pages ship fake
-// browser UI). Blob URLs are same-origin and allowed, so we decode
-// the base64 to bytes once, make a Blob, and use URL.createObjectURL
-// for the iframe src and the "Open in new tab" href.
-var _orgChartPdfBlobUrl = null;
+// Org Chart tab renders the MN Structure PDF inline via Mozilla's
+// PDF.js library (loaded from cdnjs on first tab open). Apps Script's
+// nested sandbox blocks the browser's native PDF viewer for both
+// data: and blob: URLs, so we render each page to a <canvas>
+// ourselves — that goes through the normal 2D-context path which
+// Chrome never blocks. The raw bytes are kept in memory once decoded
+// so zoom in/out re-renders without re-fetching.
+var _orgChartPdf = { bytes: null, pdf: null, scale: 1, blobUrl: null };
+var _PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+var _PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
 function loadOrgChartPdf() {
-  var iframe = document.getElementById('orgchart-pdf-iframe');
   var loading = document.getElementById('orgchart-pdf-loading');
-  var newTab = document.getElementById('orgchart-pdf-newtab');
-  if (!iframe) return;
-  if (_orgChartPdfBlobUrl) {
-    iframe.src = _orgChartPdfBlobUrl;
-    iframe.style.display = '';
-    if (loading) loading.style.display = 'none';
-    if (newTab) { newTab.href = _orgChartPdfBlobUrl; newTab.style.display = ''; }
+  var newTab  = document.getElementById('orgchart-pdf-newtab');
+  if (!loading) return;
+  if (_orgChartPdf.pdf) {
+    _renderOrgChartPdf();
     return;
   }
-  if (loading) loading.style.display = '';
-  iframe.style.display = 'none';
-  google.script.run
-    .withSuccessHandler(function(b64) {
-      if (!b64) {
-        if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">No PDF data returned from server.</div>';
-        return;
-      }
-      try {
-        var binary = atob(b64);
-        var bytes = new Uint8Array(binary.length);
-        for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        var blob = new Blob([bytes], { type: 'application/pdf' });
-        _orgChartPdfBlobUrl = URL.createObjectURL(blob);
-        iframe.src = _orgChartPdfBlobUrl;
-        iframe.style.display = '';
-        if (loading) loading.style.display = 'none';
-        if (newTab) { newTab.href = _orgChartPdfBlobUrl; newTab.style.display = ''; }
-      } catch (e) {
-        if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">Could not decode the org chart PDF: ' + esc(e.message || String(e)) + '</div>';
-      }
-    })
-    .withFailureHandler(function(e) {
-      if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">Could not load the org chart PDF: ' + esc(e.message || String(e)) + '</div>';
-    })
-    .getOrgChartPdfBase64();
+  loading.innerHTML = '<div style="font-size:14px">Loading org chart PDF…</div><div style="font-size:12px;margin-top:6px">~150 KB · first time only</div>';
+  // Load PDF.js from CDN on first use. Google Charts loads from gstatic
+  // the same way (line 8), so Apps Script's CSP allows external scripts.
+  function afterLib() {
+    try { pdfjsLib.GlobalWorkerOptions.workerSrc = _PDFJS_WORKER; } catch(e) {}
+    google.script.run
+      .withSuccessHandler(function(b64) {
+        if (!b64) {
+          loading.innerHTML = '<span style="color:#c5221f">No PDF data returned from server.</span>';
+          return;
+        }
+        try {
+          var binary = atob(b64);
+          var bytes = new Uint8Array(binary.length);
+          for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          _orgChartPdf.bytes = bytes;
+          // Give "Open in new tab" a real href so Amanda can view the
+          // native PDF when she wants to print / annotate.
+          try {
+            var blob = new Blob([bytes], { type: 'application/pdf' });
+            _orgChartPdf.blobUrl = URL.createObjectURL(blob);
+            if (newTab) { newTab.href = _orgChartPdf.blobUrl; newTab.style.display = ''; }
+          } catch(e) { /* ignore — inline render still works */ }
+          // Pass a COPY to PDF.js — it consumes the buffer and leaves
+          // the original bytes untransferred for the "new tab" blob.
+          pdfjsLib.getDocument({ data: bytes.slice(0) }).promise.then(function(pdf) {
+            _orgChartPdf.pdf = pdf;
+            _renderOrgChartPdf();
+          }).catch(function(err) {
+            loading.innerHTML = '<span style="color:#c5221f">PDF.js couldn\'t open the file: ' + esc(err.message || String(err)) + '</span>';
+          });
+        } catch (e) {
+          loading.innerHTML = '<span style="color:#c5221f">Could not decode the org chart PDF: ' + esc(e.message || String(e)) + '</span>';
+        }
+      })
+      .withFailureHandler(function(e) {
+        loading.innerHTML = '<span style="color:#c5221f">Could not load the org chart PDF: ' + esc(e.message || String(e)) + '</span>';
+      })
+      .getOrgChartPdfBase64();
+  }
+  if (typeof pdfjsLib !== 'undefined') { afterLib(); return; }
+  var s = document.createElement('script');
+  s.src = _PDFJS_CDN;
+  s.onload = afterLib;
+  s.onerror = function() {
+    loading.innerHTML = '<span style="color:#c5221f">Couldn\'t load PDF.js from cdnjs. Click "Open in new tab" to view the chart.</span>';
+  };
+  document.head.appendChild(s);
+}
+
+function _renderOrgChartPdf() {
+  var container = document.getElementById('orgchart-pdf-container');
+  var pdf = _orgChartPdf.pdf;
+  if (!container || !pdf) return;
+  // Compute a reasonable fit-to-width scale on first render; subsequent
+  // zoom steps multiply from there. The container's inner width (minus
+  // padding) sets the ceiling so the PDF fills the panel on desktop
+  // without horizontal scroll on page 1.
+  if (!_orgChartPdf.scale || _orgChartPdf.scale === 1) {
+    pdf.getPage(1).then(function(p) {
+      var v = p.getViewport({ scale: 1 });
+      var innerW = Math.max(300, container.clientWidth - 48);
+      _orgChartPdf.scale = Math.min(2.5, innerW / v.width);
+      _renderOrgChartPdfInner();
+    });
+  } else {
+    _renderOrgChartPdfInner();
+  }
+}
+
+function _renderOrgChartPdfInner() {
+  var container = document.getElementById('orgchart-pdf-container');
+  var pdf = _orgChartPdf.pdf;
+  if (!container || !pdf) return;
+  container.innerHTML = '';
+  for (var pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    (function(n) {
+      pdf.getPage(n).then(function(page) {
+        var viewport = page.getViewport({ scale: _orgChartPdf.scale });
+        var canvas = document.createElement('canvas');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        canvas.style.display = 'block';
+        canvas.style.margin = '0 auto 16px';
+        canvas.style.maxWidth = '100%';
+        canvas.style.height = 'auto';
+        canvas.style.boxShadow = '0 2px 8px rgba(0,0,0,0.08)';
+        canvas.style.borderRadius = '4px';
+        var ctx = canvas.getContext('2d');
+        container.appendChild(canvas);
+        page.render({ canvasContext: ctx, viewport: viewport });
+      });
+    })(pageNum);
+  }
+}
+
+function _orgChartZoom(delta) {
+  if (!_orgChartPdf.pdf) return;
+  if (delta === 0) {
+    // "Fit" — recompute from container width.
+    _orgChartPdf.scale = 1;
+    _renderOrgChartPdf();
+    return;
+  }
+  _orgChartPdf.scale = Math.max(0.4, Math.min(3, (_orgChartPdf.scale || 1) + delta));
+  _renderOrgChartPdfInner();
 }
 
 function loadAndRenderOrgChart() {
