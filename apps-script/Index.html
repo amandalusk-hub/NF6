@@ -505,37 +505,30 @@ body.read-only .btn-secondary[onclick*="close"]{ display:inline-flex !important;
     </div>
   </div>
 
-  <!-- Org Chart -->
+  <!-- Org Chart — static PDF embed. Replaces the old Google-Charts auto-
+       layout (which was out of date against the current MN Structure PDF
+       that Mike maintains in Keynote). loadOrgChartPdf() lazy-loads the
+       PDF bytes from the server on first tab switch, then caches them in
+       a data URL so subsequent switches are instant. "Open in new tab"
+       falls back for mobile browsers that won't render PDFs in an
+       iframe. -->
   <div class="tab-panel" id="tab-orgchart">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <h2 style="margin:0;font-size:16px;color:#0d2137">Entity Structure</h2>
+        <span style="font-size:11px;color:#7a8ba8">MN Structure (current)</span>
       </div>
       <div style="display:flex;gap:8px">
-        <button class="btn btn-primary" onclick="openOCNodeModal(null)" style="font-size:13px">+ Add Entity</button>
+        <a id="orgchart-pdf-newtab" href="#" target="_blank" rel="noopener" style="display:none;background:#0d2137;color:#fff;border:none;padding:8px 14px;border-radius:5px;font-size:12.5px;font-weight:500;text-decoration:none">Open in new tab</a>
       </div>
     </div>
-    <!-- Google Charts OrgChart renders here. Auto layout + auto line routing.
-         Node click → openOCNodeModal(id) for editing (kept from old flow).
-         Zoom / Fit controls layered on top since Google Charts doesn't
-         ship its own. -->
-    <div id="oc-google-chart-wrap" style="width:100%;height:calc(100vh - 200px);background:#fff;border-radius:12px;border:1px solid #dfe6ee;overflow:auto;padding:24px;position:relative">
-      <!-- Floating zoom + fit controls -->
-      <div style="position:sticky;top:0;z-index:5;display:flex;justify-content:flex-end;gap:6px;margin-bottom:-30px;padding-bottom:8px;pointer-events:none">
-        <div style="display:flex;gap:4px;background:rgba(255,255,255,.95);border:1px solid #dfe6ee;border-radius:6px;padding:3px;box-shadow:0 1px 3px rgba(0,0,0,.06);pointer-events:auto">
-          <button onclick="ocZoom(-0.1)" title="Zoom out" style="border:none;background:#f4f8fc;color:#0d2137;width:30px;height:26px;border-radius:4px;cursor:pointer;font-size:16px;font-weight:700;line-height:1">−</button>
-          <button onclick="ocZoomReset()" title="Reset zoom" style="border:none;background:#f4f8fc;color:#0d2137;padding:0 10px;height:26px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600">Fit</button>
-          <button onclick="ocZoom(0.1)" title="Zoom in" style="border:none;background:#f4f8fc;color:#0d2137;width:30px;height:26px;border-radius:4px;cursor:pointer;font-size:16px;font-weight:700;line-height:1">+</button>
-          <span id="oc-zoom-lbl" style="align-self:center;font-size:11px;color:#5f7791;padding:0 6px;min-width:38px;text-align:center">100%</span>
-        </div>
+    <div id="orgchart-pdf-wrap" style="width:100%;height:calc(100vh - 180px);background:#fff;border-radius:12px;border:1px solid #dfe6ee;overflow:hidden;position:relative">
+      <div id="orgchart-pdf-loading" style="padding:60px 20px;text-align:center;color:#7a8ba8">
+        <div style="font-size:14px">Loading org chart PDF…</div>
+        <div style="font-size:12px;margin-top:6px">~150 KB · first time only</div>
       </div>
-      <div id="oc-google-chart" style="min-width:100%;transform-origin:top left"></div>
-      <div id="oc-empty" style="display:none;text-align:center;padding:60px 20px;color:#7a8ba8">
-        <div style="font-size:14px;margin-bottom:6px">No entities in the org chart yet.</div>
-        <div style="font-size:12px">Run <em>Tracker → Seed NF6 Family Org Chart</em> from the sheet menu, or click <strong>+ Add Entity</strong>.</div>
-      </div>
+      <iframe id="orgchart-pdf-iframe" style="display:none;width:100%;height:100%;border:none" title="Entity Structure PDF"></iframe>
     </div>
-    <div style="margin-top:8px;font-size:11px;color:#7a8ba8">Click any node to edit · Use − / + / Fit to zoom (or Ctrl+scroll)</div>
   </div>
 
   <!-- ═══════════════════════════════════════════════════════════════ -->
@@ -3000,7 +2993,7 @@ function switchTab(name){
     try { activeBtn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' }); } catch(e) {}
   }
   if(name==='balance')  renderBalanceHistory();
-  if(name==='orgchart') loadAndRenderOrgChart();
+  if(name==='orgchart') loadOrgChartPdf();
   if(name==='history')  ensureHistoryLoaded();
   if(name==='tlmnd')    loadTLMNDCashFlow();
   if(name==='loans')    loadLoans();
@@ -5117,6 +5110,45 @@ function ensureHistoryLoaded(callback) {
 
 // -- Org Chart --------------------------------------------------------------
 let _ocLoaded = false;
+// Org Chart tab now embeds a static PDF (MN Structure) that Mike
+// maintains outside this app. Lazy-loads the PDF on first tab switch
+// and caches the data URL so subsequent switches are instant. The
+// older Google-Charts org chart (loadAndRenderOrgChart + friends below)
+// is kept around in case we want it back later but is no longer wired
+// to the tab.
+var _orgChartPdfDataUrl = null;
+function loadOrgChartPdf() {
+  var iframe = document.getElementById('orgchart-pdf-iframe');
+  var loading = document.getElementById('orgchart-pdf-loading');
+  var newTab = document.getElementById('orgchart-pdf-newtab');
+  if (!iframe) return;
+  if (_orgChartPdfDataUrl) {
+    iframe.src = _orgChartPdfDataUrl;
+    iframe.style.display = '';
+    if (loading) loading.style.display = 'none';
+    if (newTab) { newTab.href = _orgChartPdfDataUrl; newTab.style.display = ''; }
+    return;
+  }
+  if (loading) loading.style.display = '';
+  iframe.style.display = 'none';
+  google.script.run
+    .withSuccessHandler(function(b64) {
+      if (!b64) {
+        if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">No PDF data returned from server.</div>';
+        return;
+      }
+      _orgChartPdfDataUrl = 'data:application/pdf;base64,' + b64;
+      iframe.src = _orgChartPdfDataUrl;
+      iframe.style.display = '';
+      if (loading) loading.style.display = 'none';
+      if (newTab) { newTab.href = _orgChartPdfDataUrl; newTab.style.display = ''; }
+    })
+    .withFailureHandler(function(e) {
+      if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">Could not load the org chart PDF: ' + esc(e.message || String(e)) + '</div>';
+    })
+    .getOrgChartPdfBase64();
+}
+
 function loadAndRenderOrgChart() {
   if (_ocLoaded) { renderOrgChart(); return; }
   showLoading(true);
