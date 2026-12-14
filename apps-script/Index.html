@@ -5112,21 +5112,24 @@ function ensureHistoryLoaded(callback) {
 let _ocLoaded = false;
 // Org Chart tab now embeds a static PDF (MN Structure) that Mike
 // maintains outside this app. Lazy-loads the PDF on first tab switch
-// and caches the data URL so subsequent switches are instant. The
-// older Google-Charts org chart (loadAndRenderOrgChart + friends below)
-// is kept around in case we want it back later but is no longer wired
-// to the tab.
-var _orgChartPdfDataUrl = null;
+// and caches a Blob URL so subsequent switches are instant.
+//
+// Chrome refuses to render `data:application/pdf;base64,...` in an
+// iframe (security policy — it would let embedded pages ship fake
+// browser UI). Blob URLs are same-origin and allowed, so we decode
+// the base64 to bytes once, make a Blob, and use URL.createObjectURL
+// for the iframe src and the "Open in new tab" href.
+var _orgChartPdfBlobUrl = null;
 function loadOrgChartPdf() {
   var iframe = document.getElementById('orgchart-pdf-iframe');
   var loading = document.getElementById('orgchart-pdf-loading');
   var newTab = document.getElementById('orgchart-pdf-newtab');
   if (!iframe) return;
-  if (_orgChartPdfDataUrl) {
-    iframe.src = _orgChartPdfDataUrl;
+  if (_orgChartPdfBlobUrl) {
+    iframe.src = _orgChartPdfBlobUrl;
     iframe.style.display = '';
     if (loading) loading.style.display = 'none';
-    if (newTab) { newTab.href = _orgChartPdfDataUrl; newTab.style.display = ''; }
+    if (newTab) { newTab.href = _orgChartPdfBlobUrl; newTab.style.display = ''; }
     return;
   }
   if (loading) loading.style.display = '';
@@ -5137,11 +5140,19 @@ function loadOrgChartPdf() {
         if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">No PDF data returned from server.</div>';
         return;
       }
-      _orgChartPdfDataUrl = 'data:application/pdf;base64,' + b64;
-      iframe.src = _orgChartPdfDataUrl;
-      iframe.style.display = '';
-      if (loading) loading.style.display = 'none';
-      if (newTab) { newTab.href = _orgChartPdfDataUrl; newTab.style.display = ''; }
+      try {
+        var binary = atob(b64);
+        var bytes = new Uint8Array(binary.length);
+        for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        var blob = new Blob([bytes], { type: 'application/pdf' });
+        _orgChartPdfBlobUrl = URL.createObjectURL(blob);
+        iframe.src = _orgChartPdfBlobUrl;
+        iframe.style.display = '';
+        if (loading) loading.style.display = 'none';
+        if (newTab) { newTab.href = _orgChartPdfBlobUrl; newTab.style.display = ''; }
+      } catch (e) {
+        if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">Could not decode the org chart PDF: ' + esc(e.message || String(e)) + '</div>';
+      }
     })
     .withFailureHandler(function(e) {
       if (loading) loading.innerHTML = '<div style="color:#c5221f;font-size:13px">Could not load the org chart PDF: ' + esc(e.message || String(e)) + '</div>';
