@@ -5215,10 +5215,14 @@ function _renderOrgChartPdfInner() {
         canvas.height = viewport.height;
         canvas.style.display = 'block';
         canvas.style.margin = '0 auto 16px';
-        canvas.style.maxWidth = '100%';
-        canvas.style.height = 'auto';
         canvas.style.boxShadow = '0 2px 8px rgba(0,0,0,0.08)';
         canvas.style.borderRadius = '4px';
+        // Explicitly size at the rendered pixel count — no CSS cap, so
+        // zoom-in actually grows the visible chart. The container has
+        // overflow:auto so horizontal scroll kicks in when we go past
+        // its width.
+        canvas.style.width  = viewport.width  + 'px';
+        canvas.style.height = viewport.height + 'px';
         var ctx = canvas.getContext('2d');
         container.appendChild(canvas);
         page.render({ canvasContext: ctx, viewport: viewport });
